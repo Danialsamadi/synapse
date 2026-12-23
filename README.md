@@ -4,6 +4,9 @@
 
 [![CI](https://github.com/Danialsamadi/synapse/actions/workflows/ci.yml/badge.svg)](https://github.com/Danialsamadi/synapse/actions/workflows/ci.yml)
 [![npm](https://img.shields.io/npm/v/synapse-os)](https://www.npmjs.com/package/synapse-os)
+[![LongMemEval: 96.0%](https://img.shields.io/badge/LongMemEval-96.0%25-10b981)](BENCHMARKS.md)
+[![MCP: stdio + CLI](https://img.shields.io/badge/MCP-stdio%20%2B%20CLI-0ea5e9)](#use-from-any-ai-agent)
+[![SQLite: Local-First](https://img.shields.io/badge/SQLite-Local--First-0f172a)](#privacy)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 ![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6)
 

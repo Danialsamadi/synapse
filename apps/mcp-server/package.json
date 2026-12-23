@@ -1,7 +1,7 @@
 {
   "name": "synapse-os",
   "version": "0.6.0",
-  "description": "Synapse — local-first long-term memory for AI agents, over MCP",
+  "description": "Bi-temporal SQLite memory engine, MCP server & CLI for AI agents (Claude Code, Cursor, OpenCode) — hybrid BM25 + Float32 vector + graph recall",
   "type": "module",
   "license": "GPL-3.0-only",
   "repository": {
@@ -11,10 +11,25 @@
   },
   "keywords": [
     "mcp",
-    "memory",
+    "mcp-server",
+    "model-context-protocol",
+    "agent-memory",
+    "long-term-memory",
+    "episodic-memory",
+    "bitemporal",
+    "knowledge-graph",
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "opencode",
     "ai-agents",
     "sqlite",
-    "local-first"
+    "fts5",
+    "bm25",
+    "hybrid-search",
+    "local-first",
+    "llm-memory",
+    "rag"
   ],
   "bin": {
     "synapse-os": "dist/index.js"
