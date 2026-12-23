@@ -9,7 +9,7 @@
 
 > Chat history is a log. Synapse is a brain.
 
-Synapse is a **local-first personal memory operating system** that gives AI agents durable, typed long-term memory. It extracts semantic facts from episodic conversations, anchors single-current-value facts to entity keys so new values supersede old ones, detects and resolves conflicts, decays stale information, and retrieves with a hybrid scoring pipeline that attaches trust qualifiers and learns from agent feedback — all on local SQLite with full user control over export and purge. It refuses to store credentials, and an always-on digest covers what retrieval can't: the facts an agent should just know at session start.
+Synapse is a **local-first personal memory operating system** that gives AI agents durable, typed long-term memory. It extracts semantic facts and procedural preferences from episodic conversations, canonicalizes and anchors single-current-value facts to entity keys so new values supersede old ones while preserving bi-temporal validity windows (`validFrom` / `validUntil`) for point-in-time `asOf` recall, detects and resolves conflicts, decays stale information, and retrieves with a hybrid scoring and 2-hop spreading-activation pipeline that attaches trust qualifiers and learns from agent feedback — all on local SQLite with binary `Float32` vector storage and full user control over export and purge. It refuses to store credentials, and an always-on digest covers what retrieval can't: the facts an agent should just know at session start.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ flowchart TB
 
     subgraph Tools["Memory tools (Zod-validated, importance-capped)"]
         W["memory_write<br/>+ entityKey supersession"]
-        R["memory_retrieve<br/>+ trust qualifiers"]
+        R["memory_retrieve<br/>+ asOf & trust qualifiers"]
         D["memory_digest<br/>always-on core memory"]
         F["memory_feedback<br/>helpful / stale / wrong"]
     end
@@ -38,7 +38,7 @@ flowchart TB
     end
 
     subgraph Providers["Providers (env-configured factories)"]
-        EMB["Embeddings<br/>hash (offline) · OpenAI-compatible"]
+        EMB["Embeddings<br/>hash · ngram · local ONNX · OpenAI-compatible"]
         LLM["LLM<br/>OpenAI-compatible · FakeLlm for tests"]
     end
 
@@ -94,7 +94,8 @@ Retrieval also closes the loop instead of being a one-way pipe:
 - **Touch-on-retrieve** — returned memories get their `lastAccessedAt` bumped, so memories that keep proving relevant rank higher over time via the recency term.
 - **Abstention** — pass `minScore` and Synapse returns nothing rather than weakly-related noise; an empty result is a signal, not a failure.
 - **Rank-based group boost** — the tag group whose best member scored highest gets a small additive boost for all its members (ordinal, not distance-based), so weak siblings of a strong hit outrank unrelated stragglers.
-- **1-hop link expansion** — a hit on a memory pulls in its `part_of` / `related_to` neighbors at half score when there's room, so a hit on a chapter brings its book along.
+- **2-hop degree-damped spreading activation** — hits propagate activation up to 2 hops across structural edges (`part_of`, `related_to`, `supports`) damped by out-degree (`(score * 0.5) / (1 + log2(degree))`) with a multi-path convergence cap, so multi-hop chains (`section → chapter → book`) surface without high-degree hub nodes flooding leftover slots, while `supersedes` and `contradicts` edges are never followed.
+- **Bi-temporal validity & point-in-time `asOf` recall** — memories track `validFrom` and `validUntil` alongside write timestamps; supersession and conflict resolution stamp `validUntil` on retired facts, and passing `asOf` queries what was true at that historical point in time (including spreading activation across historically valid neighbors).
 - **Semantic dedup at write time** — a new memory near-identical to an existing one is absorbed instead of stored twice, keeping retrieval results from filling with duplicates.
 
 ## Memory tools (MCP)
@@ -102,11 +103,11 @@ Retrieval also closes the loop instead of being a one-way pipe:
 | Tool | What it does |
 |------|--------------|
 | `memory_write` | Store a typed memory (episodic / semantic / procedural). Pass `entityKey` (e.g. `user.employer`) for single-current-value facts — a new value automatically supersedes the old one instead of coexisting with it. Content that looks like a credential is rejected (see [Secret detection](#secret-detection)). |
-| `memory_retrieve` | Hybrid-scored recall with trust qualifiers on each result. |
+| `memory_retrieve` | Hybrid-scored recall with optional point-in-time `asOf` filtering and trust qualifiers on each result. |
 | `memory_digest` | Always-on core memory: pinned + most important facts as one capped block. Call once at session start — the "agent should just know this" layer that pure retrieval misses. |
 | `memory_feedback` | Report a retrieved memory as `helpful`, `stale`, or `wrong`. Helpful raises confidence (and re-activates a disputed memory); stale/wrong lowers it and marks the memory disputed, hiding it from default retrieval. |
 
-**Entity anchoring** fixes the classic staleness bug ("I work at Acme Corp" retrieved three months after you switched jobs): facts with an `entityKey` behave like a current-value slot, not an append-only log. The consolidation job emits entity keys too, so facts extracted from conversation get the same treatment. Superseded values stay in history (`status: superseded`, linked via `supersedes`) — nothing is silently lost.
+**Entity anchoring & canonical resolution** fixes the classic staleness and key-drift bugs ("I work at Acme Corp" retrieved three months after you switched jobs, or agents drifting across `User.Employer`, `user/employer`, and `employer`): entity keys are canonicalized (`normalizeEntityKey`), matched against registered `entity_aliases` and unambiguous bare `.suffix` keys, and treated as a current-value slot rather than an append-only log. The consolidation job receives existing active entity keys so extracted facts reuse established keys, and extracts both `semantic` facts and `procedural` preferences. Superseded values stay in history (`status: superseded`, `validUntil` stamped, linked via `supersedes`) — nothing is silently lost, and historical `asOf` queries still recall them accurately.
 
 ## Quick start
 
@@ -254,7 +255,7 @@ Synapse refuses to store credentials. Every write path — MCP, HTTP API, CLI, t
 | Stale-fact rate | 0.000 |
 | Pass rate | 0.969 |
 
-Golden-case numbers are measured in **hash mode** (no semantic vectors — FTS5 + importance/recency/confidence only), i.e. the worst-case constrained-environment configuration. Real embedding providers add paraphrase recall on top. Scale caveat: these are personal-scale figures (hundreds to ~1K memories, linear vector scan); 10K+ retrieval is unbenchmarked — treat performance claims beyond that as unproven.
+Golden-case numbers are measured in **hash mode** (no semantic vectors — FTS5 + importance/recency/confidence only), i.e. the worst-case constrained-environment configuration. Real embedding providers add paraphrase recall on top. Embeddings are stored as packed binary `Float32` SQLite `BLOB`s (`vector_blob`, zero `JSON.parse` overhead on scans, with transparent fallback for legacy `vector_json` rows) and graph edges are batch-hydrated in a single chunked SQL query. Scale caveat: these are personal-scale figures (hundreds to ~1K memories, linear vector scan); 10K+ retrieval is unbenchmarked — treat performance claims beyond that as unproven.
 
 On the external **engram-v3** benchmark (LongMemEval-format, 50 multi-session QA questions, LLM-judged): **96.0%** (48/50) — ingest the haystack sessions, retrieve, answer from retrieved memories only. Full results, metric caveats, and reproduction commands: [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -286,10 +287,11 @@ Everything is switchable by env var — no code changes. Honest expectations per
 | Provider | Env | Semantic? | Install weight | Network |
 |---|---|---|---|---|
 | `hash` (default) | `SYNAPSE_EMBED_PROVIDER=hash` | **No** — deterministic char-frequency vectors | zero extra | none |
+| `ngram` | `SYNAPSE_EMBED_PROVIDER=ngram` (+ optional `SYNAPSE_EMBED_DIMENSIONS=256`) | **Subword / lexical** — signed Weinberger feature hashing over identifier splits, prefix stems, bigrams & char 3/4-grams | zero extra | none |
 | `openai` — any OpenAI-compatible endpoint, incl. **Ollama** | `SYNAPSE_EMBED_PROVIDER=openai SYNAPSE_EMBED_BASE_URL=... SYNAPSE_EMBED_MODEL=...` (`SYNAPSE_EMBED_API_KEY` if the endpoint needs one) | Yes | zero extra | per-request to the endpoint (localhost for Ollama) |
 | `local` — transformers.js | `SYNAPSE_EMBED_PROVIDER=local` (+ optional `SYNAPSE_EMBED_MODEL=Xenova/bge-small-en-v1.5`) | Yes | **heavy, opt-in**: `npm i @huggingface/transformers` pulls the ONNX runtime (~100MB+ native binaries); model (~25MB) downloads once from HuggingFace | one-time model download, then fully on-device |
 
-**Default selection:** an explicit `SYNAPSE_EMBED_PROVIDER` always wins. Otherwise, if `SYNAPSE_EMBED_API_KEY` or `SYNAPSE_EMBED_BASE_URL` is set, Synapse assumes `openai`. Otherwise it runs `hash` and prints a loud startup warning: in hash mode the vector term is disabled entirely (no noise in the ranking) and retrieval works on FTS5 keyword search + importance/recency/confidence — genuinely useful for structured/keyword-ish recall, blind to paraphrase. Semantic dedup/absorb at write time is also disabled in hash mode, so near-duplicate wording is stored rather than mis-merged.
+**Default selection:** an explicit `SYNAPSE_EMBED_PROVIDER` always wins. Otherwise, if `SYNAPSE_EMBED_API_KEY` or `SYNAPSE_EMBED_BASE_URL` is set, Synapse assumes `openai`. Next, if `@huggingface/transformers` is installed and the target ONNX model is already cached locally on disk (`LocalEmbeddingProvider.isCachedOffline`), Synapse automatically promotes to `local` with zero network calls. Otherwise it runs `hash` and prints a loud startup warning: in hash mode the vector term is disabled entirely (no noise in the ranking) and retrieval works on FTS5 keyword search + importance/recency/confidence — genuinely useful for structured/keyword-ish recall, blind to paraphrase. For zero-dependency offline subword/identifier vector recall without ONNX or Ollama, set `SYNAPSE_EMBED_PROVIDER=ngram`. Semantic dedup/absorb at write time is disabled in hash mode, so near-duplicate wording is stored rather than mis-merged.
 
 **Recommended path for constrained environments** (containers, no native toolchain, small disks): Ollama — real embeddings, no npm-install weight: `ollama pull nomic-embed-text`, then the `openai` row above with `SYNAPSE_EMBED_BASE_URL=http://localhost:11434/v1`.
 
