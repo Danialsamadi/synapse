@@ -5,6 +5,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- Bi-temporal validity windows (`validFrom` / `validUntil`, schema v6–v7) and
+  point-in-time `asOf` recall across core, store, SDK, and MCP `memory_retrieve`:
+  supersession and conflict resolution automatically stamp `validUntil` on
+  retired facts so historical `asOf` queries recall what was valid at that moment.
+- Canonical `entityKey` normalization (`normalizeEntityKey`), `entity_aliases`
+  table (schema v8), unambiguous bare `.suffix` resolution, and context-aware
+  consolidation that reuses active entity keys and extracts both `semantic`
+  facts and `procedural` preferences.
+- `NgramEmbeddingProvider` (`SYNAPSE_EMBED_PROVIDER=ngram`): zero-dependency,
+  zero-network 256-dim subword feature-hashed embeddings (Weinberger signed
+  hashing over identifier splits, prefix stems, bigrams, and char 3/4-grams),
+  plus automatic zero-network promotion to `local` when `@huggingface/transformers`
+  and a cached ONNX model are already present on disk (`isCachedOffline`).
+
+### Changed
+- Binary `Float32` SQLite `BLOB` embedding storage (`vector_blob`, schema v5):
+  eliminates `JSON.parse` overhead across retrieval, write dedup, and conflict
+  scans while falling back transparently for legacy `vector_json` rows.
+- Batched graph link hydration (`hydrateLinks`): retires `links_json` parsing
+  and replaces per-row $N+1$ link queries with chunked single-query hydration.
+- Graph retrieval upgraded from flat 1-hop `0.5x` link expansion to 2-hop
+  degree-damped spreading activation (`part_of`, `related_to`, `supports`,
+  damped by `1 + log2(degree)` with multi-path convergence cap).
+
 ## [0.5.0] - 2026-08-30
 
 ### Added
