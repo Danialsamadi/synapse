@@ -111,9 +111,10 @@ export function createSynapseMcpServer(repo: MemoryRepository): McpServer {
           .describe("Usually omit this. Facts are stored as semantic/procedural — filtering to episodic will miss them."),
         tags: z.array(z.string()).optional(),
         minScore: z.number().min(0).max(1).optional(),
+        asOf: z.string().min(1).optional(),
       },
     },
-    async ({ query, limit, types, tags, minScore }) => {
+    async ({ query, limit, types, tags, minScore, asOf }) => {
       const result = await retrieval.retrieve({
         query,
         userId: "local",
@@ -121,6 +122,7 @@ export function createSynapseMcpServer(repo: MemoryRepository): McpServer {
         ...(types ? { types } : {}),
         ...(tags ? { tags } : {}),
         ...(minScore !== undefined ? { minScore } : {}),
+        ...(asOf ? { asOf } : {}),
       });
       if (result.memories.length === 0) {
         const filtered = (types?.length || tags?.length) && result.stats.candidateCount === 0;

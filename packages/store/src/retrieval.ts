@@ -43,9 +43,10 @@ export class RetrievalService {
     sections: Array<{ label: string; description: string; items: string[] }>;
     truncated: boolean;
   } {
+    const nowMs = Date.now();
     const active = this.repo
       .list(userId, { status: "active" })
-      .filter((m) => m.type !== "working");
+      .filter((m) => m.type !== "working" && isCurrentlyValid(m, nowMs));
     const pinned = active.filter((m) => m.retention.mode === "pinned");
     const rest = active
       .filter((m) => m.retention.mode !== "pinned")
@@ -103,25 +104,31 @@ export class RetrievalService {
     stats: { candidateCount: number; latencyMs: number };
   }> {
     const start = performance.now();
-    // One clock for the whole call: the query window, recency and decay must
-    // agree. req.now lets a caller ask a question as of a past date; an
-    // unparseable value falls back rather than throwing RangeError out of
-    // toISOString() — retrieve() is reachable from HTTP and MCP.
-    const parsedNow = req.now ? new Date(req.now) : new Date();
-    const now = Number.isNaN(parsedNow.getTime()) ? new Date() : parsedNow;
-    // Explicit since/until win; otherwise mine the query for relative time
-    // ("yesterday", "last week") so temporal questions filter by date.
+    const parsedAsOf = req.asOf ? new Date(req.asOf) : undefined;
+    const asOfDate = parsedAsOf && !Number.isNaN(parsedAsOf.getTime()) ? parsedAsOf : undefined;
+    const parsedNow = req.now ? new Date(req.now) : undefined;
+    const now =
+      parsedNow && !Number.isNaN(parsedNow.getTime())
+        ? parsedNow
+        : (asOfDate ?? new Date());
     if (req.since === undefined && req.until === undefined) {
       req = { ...req, ...parseTimeWindow(req.query, now) };
     }
     const active = this.repo.list(req.userId, { status: "active" });
     const disputed = req.includeDisputed ? this.repo.list(req.userId, { status: "disputed" }) : [];
-    // No empty-pool fallback on purpose. An empty window used to mean "the clock
-    // was wrong" (measured: 7 LongMemEval questions resolved their window into
-    // the current year and retrieved nothing) — fixed above by anchoring to
-    // req.now. What remains is the honest case: nothing happened in the window
-    // the user asked about, and saying so is why abstention scores 7/7.
-    const eligible = [...active, ...disputed].filter((m) => {
+    let spreadPool: Memory[];
+    let pool: Memory[];
+    if (asOfDate) {
+      const asOfMs = asOfDate.getTime();
+      const superseded = this.repo.list(req.userId, { status: "superseded" });
+      spreadPool = [...active, ...superseded].filter((m) => isTemporallyValidAt(m, asOfMs));
+      pool = [...spreadPool, ...disputed.filter((m) => isTemporallyValidAt(m, asOfMs))];
+    } else {
+      const nowMs = now.getTime();
+      spreadPool = active.filter((m) => isCurrentlyValid(m, nowMs));
+      pool = [...spreadPool, ...disputed.filter((m) => isCurrentlyValid(m, nowMs))];
+    }
+    const eligible = pool.filter((m) => {
       if (req.types && !req.types.includes(m.type)) return false;
       if (req.tags && !req.tags.some((t) => m.tags.includes(t))) return false;
       // Temporal filters match when the fact was true (event time), not when
@@ -217,7 +224,7 @@ export class RetrievalService {
 
     if (top.length > 0 && top.length < req.limit) {
       const eligibleIds = new Set(eligible.map((m) => m.id));
-      const extras = spreadActivation(topScored, active, eligibleIds, req, now);
+      const extras = spreadActivation(topScored, spreadPool, eligibleIds, req, now);
       top = [...top, ...extras.slice(0, req.limit - top.length)];
     }
     if (req.rerank && this.llm && top.length > 1) {
@@ -248,6 +255,26 @@ export class RetrievalService {
       stats: { candidateCount: candidates.length, latencyMs: Math.round(performance.now() - start) },
     };
   }
+}
+
+function isTemporallyValidAt(m: Memory, atMs: number): boolean {
+  const startMs = Date.parse(m.validFrom ?? eventTime(m));
+  if (!Number.isNaN(startMs) && startMs > atMs) return false;
+  const endMs = m.validUntil ? Date.parse(m.validUntil) : NaN;
+  if (!Number.isNaN(endMs) && endMs <= atMs) return false;
+  return true;
+}
+
+function isCurrentlyValid(m: Memory, nowMs: number): boolean {
+  if (m.validFrom) {
+    const startMs = Date.parse(m.validFrom);
+    if (!Number.isNaN(startMs) && startMs > nowMs) return false;
+  }
+  if (m.validUntil) {
+    const endMs = Date.parse(m.validUntil);
+    if (!Number.isNaN(endMs) && endMs <= nowMs) return false;
+  }
+  return true;
 }
 
 function spreadActivation(

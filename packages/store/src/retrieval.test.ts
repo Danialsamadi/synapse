@@ -443,3 +443,124 @@ describe("RetrievalService question-time anchoring", () => {
     repo.close();
   });
 });
+
+describe("bi-temporal asOf retrieval and digest", () => {
+  it("retrieves superseded historical truth at asOf and excludes future or expired facts currently", async () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const svc = new RetrievalService(repo, new HashEmbeddingProvider());
+
+    const acme = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "User works at Acme Robotics",
+      entityKey: "user.employer",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    const initech = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "User works at Initech Systems",
+      entityKey: "user.employer",
+      validFrom: "2024-06-01T00:00:00.000Z",
+    });
+    const futureFact = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "User works at Future Orbital",
+      validFrom: "2099-01-01T00:00:00.000Z",
+    });
+    const expiredFact = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "User works at Expired Labs",
+      validFrom: "2020-01-01T00:00:00.000Z",
+      validUntil: "2021-01-01T00:00:00.000Z",
+    });
+
+    const historical = await svc.retrieve({
+      query: "where does user work",
+      userId: "local",
+      limit: 10,
+      asOf: "2023-10-01T00:00:00.000Z",
+    });
+    const histIds = new Set(historical.memories.map((m) => m.id));
+    assert.ok(histIds.has(acme.memory.id));
+    assert.ok(!histIds.has(initech.memory.id));
+    assert.ok(!histIds.has(futureFact.id));
+    assert.ok(!histIds.has(expiredFact.id));
+
+    const current = await svc.retrieve({
+      query: "where does user work",
+      userId: "local",
+      limit: 10,
+    });
+    const curIds = new Set(current.memories.map((m) => m.id));
+    assert.ok(curIds.has(initech.memory.id));
+    assert.ok(!curIds.has(acme.memory.id));
+    assert.ok(!curIds.has(futureFact.id));
+    assert.ok(!curIds.has(expiredFact.id));
+
+    const digest = svc.digest("local", 12);
+    const digestIds = new Set(digest.items.map((i) => i.id));
+    assert.ok(digestIds.has(initech.memory.id));
+    assert.ok(!digestIds.has(futureFact.id));
+    assert.ok(!digestIds.has(expiredFact.id));
+    repo.close();
+  });
+
+  it("spreads activation across temporally valid superseded neighbors at asOf", async () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const svc = new RetrievalService(repo, new HashEmbeddingProvider());
+
+    const oldTeam = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Assigned to Helios propulsion division",
+      entityKey: "user.team",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    const oldManager = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Reporting to Elena Vance",
+      entityKey: "user.manager",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    repo.addLink(oldTeam.memory.id, oldManager.memory.id, "part_of");
+
+    const laterNeighbor = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "Reporting to Marcus Cole",
+      validFrom: "2025-01-01T00:00:00.000Z",
+    });
+    repo.addLink(oldTeam.memory.id, laterNeighbor.id, "part_of");
+
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Assigned to Atlas navigation division",
+      entityKey: "user.team",
+      validFrom: "2024-06-01T00:00:00.000Z",
+    });
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Reporting to Priya Nair",
+      entityKey: "user.manager",
+      validFrom: "2024-06-01T00:00:00.000Z",
+    });
+
+    const historical = await svc.retrieve({
+      query: "Helios propulsion division",
+      userId: "local",
+      limit: 8,
+      asOf: "2023-08-01T00:00:00.000Z",
+    });
+    const ids = new Set(historical.memories.map((m) => m.id));
+    assert.ok(ids.has(oldTeam.memory.id));
+    assert.ok(ids.has(oldManager.memory.id));
+    assert.ok(!ids.has(laterNeighbor.id));
+    repo.close();
+  });
+});

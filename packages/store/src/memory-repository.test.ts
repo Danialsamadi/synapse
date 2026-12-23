@@ -625,3 +625,149 @@ describe("batched link hydration and links_json retirement", () => {
     repo.close();
   });
 });
+
+describe("bi-temporal validity windows", () => {
+  it("defaults validFrom to eventTime and supports explicit validFrom, validUntil, and null clear", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const observed = "2024-03-01T00:00:00.000Z";
+    const fromObserved = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "Worked at Acme",
+      sourceRefs: [{ kind: "manual", id: "s1", observedAt: observed }],
+    });
+    assert.equal(fromObserved.validFrom, observed);
+    assert.equal(fromObserved.validUntil, undefined);
+    assert.equal(repo.get(fromObserved.id)?.validFrom, observed);
+
+    const explicit = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "Contract role",
+      validFrom: "2025-01-01T00:00:00.000Z",
+      validUntil: "2025-06-01T00:00:00.000Z",
+    });
+    assert.equal(repo.get(explicit.id)?.validFrom, "2025-01-01T00:00:00.000Z");
+    assert.equal(repo.get(explicit.id)?.validUntil, "2025-06-01T00:00:00.000Z");
+
+    const updated = repo.update(explicit.id, { validFrom: "2025-02-01T00:00:00.000Z", validUntil: null });
+    assert.equal(updated?.validFrom, "2025-02-01T00:00:00.000Z");
+    assert.equal(updated?.validUntil, undefined);
+    assert.equal(repo.get(explicit.id)?.validUntil, undefined);
+    repo.close();
+  });
+
+  it("stamps validUntil on superseded memories in createWithEntitySupersede and resolveConflict", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const oldJob = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Works at Acme",
+      entityKey: "user.employer",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    const newJob = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Works at Initech",
+      entityKey: "user.employer",
+      validFrom: "2024-06-01T00:00:00.000Z",
+    });
+    assert.equal(repo.get(oldJob.memory.id)?.status, "superseded");
+    assert.equal(repo.get(oldJob.memory.id)?.validUntil, "2024-06-01T00:00:00.000Z");
+    assert.equal(repo.get(newJob.memory.id)?.validUntil, undefined);
+
+    const olderStart = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "Lives in Toronto",
+      validFrom: "2024-05-01T00:00:00.000Z",
+    });
+    const backdatedWinner = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "Lives in Vancouver",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    const resolved = repo.resolveConflict(backdatedWinner.id, olderStart.id);
+    assert.equal(resolved?.loser.validUntil, backdatedWinner.createdAt);
+    assert.equal(repo.get(olderStart.id)?.validUntil, backdatedWinner.createdAt);
+    repo.close();
+  });
+});
+
+describe("canonical entity keys and aliases", () => {
+  it("normalizes variants so camelCase and slash keys supersede the same entity", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const first = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Uses Vim",
+      entityKey: "User.FavoriteEditor",
+    });
+    assert.equal(first.memory.structured?.entityKey, "user.favorite_editor");
+
+    const second = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Uses Neovim",
+      entityKey: "user/favorite-editor",
+    });
+    assert.equal(second.memory.structured?.entityKey, "user.favorite_editor");
+    assert.deepEqual(second.supersededIds, [first.memory.id]);
+    assert.deepEqual(repo.listActiveEntityKeys("local"), ["user.favorite_editor"]);
+    repo.close();
+  });
+
+  it("resolves registered aliases and unambiguous bare suffixes", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const canonical = repo.registerEntityAlias("CompanyName", "User/Current-Employer", "local");
+    assert.equal(canonical, "user.current_employer");
+
+    const first = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Works at Acme",
+      entityKey: "user.current_employer",
+    });
+    const second = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Works at Globex",
+      entityKey: "company_name",
+    });
+    assert.equal(second.memory.structured?.entityKey, "user.current_employer");
+    assert.deepEqual(second.supersededIds, [first.memory.id]);
+
+    const third = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Works at Initech",
+      entityKey: "current_employer",
+    });
+    assert.equal(third.memory.structured?.entityKey, "user.current_employer");
+    assert.deepEqual(third.supersededIds, [second.memory.id]);
+
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "User is Alice",
+      entityKey: "user.name",
+    });
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Project is Synapse",
+      entityKey: "project.name",
+    });
+    const ambiguous = repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "Bare name",
+      entityKey: "name",
+    });
+    assert.equal(ambiguous.memory.structured?.entityKey, "name");
+    assert.deepEqual(ambiguous.supersededIds, []);
+    repo.close();
+  });
+});

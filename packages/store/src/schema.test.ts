@@ -42,7 +42,6 @@ describe("runMigrations", () => {
     runMigrations(fresh);
     const freshCols = (fresh.pragma("table_info(embeddings)") as Array<{ name: string }>).map((c) => c.name);
     assert.ok(freshCols.includes("vector_blob"));
-    assert.equal(MIGRATIONS.length, 5);
     fresh.close();
 
     const upgraded = new Database(":memory:");
@@ -54,11 +53,34 @@ describe("runMigrations", () => {
     runMigrations(upgraded);
     const postCols = (upgraded.pragma("table_info(embeddings)") as Array<{ name: string }>).map((c) => c.name);
     assert.ok(postCols.includes("vector_blob"));
-    assert.equal(upgraded.pragma("user_version", { simple: true }), 5);
+    assert.equal(upgraded.pragma("user_version", { simple: true }), MIGRATIONS.length);
 
     upgraded.pragma("user_version = 0");
     runMigrations(upgraded);
-    assert.equal(upgraded.pragma("user_version", { simple: true }), 5);
+    assert.equal(upgraded.pragma("user_version", { simple: true }), MIGRATIONS.length);
     upgraded.close();
+  });
+
+  it("MIGRATION_V6..V8 add valid_from, valid_until, and entity_aliases cleanly from V5", () => {
+    assert.equal(MIGRATIONS.length, 8);
+    const db = new Database(":memory:");
+    for (let i = 0; i < 5; i++) db.exec(MIGRATIONS[i]!);
+    db.pragma("user_version = 5");
+    runMigrations(db);
+    assert.equal(db.pragma("user_version", { simple: true }), 8);
+
+    const memCols = (db.pragma("table_info(memories)") as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(memCols.includes("valid_from"));
+    assert.ok(memCols.includes("valid_until"));
+
+    const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((r) => r.name);
+    assert.ok(tables.includes("entity_aliases"));
+    const indexes = (db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as Array<{ name: string }>).map((r) => r.name);
+    assert.ok(indexes.includes("idx_entity_aliases_canonical"));
+
+    db.pragma("user_version = 0");
+    runMigrations(db);
+    assert.equal(db.pragma("user_version", { simple: true }), 8);
+    db.close();
   });
 });

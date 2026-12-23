@@ -58,6 +58,8 @@ export const MemorySchema = z.object({
   lastAccessedAt: z.string().optional(),
   /** Last spaced reinforcement (retrieval hit ≥ gate after the previous one). */
   lastReinforcedAt: z.string().optional(),
+  validFrom: z.string().optional(),
+  validUntil: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
   sourceRefs: z.array(SourceRefSchema),
@@ -80,6 +82,8 @@ export const CreateMemoryInputSchema = z.object({
   retention: RetentionPolicySchema.optional(),
   entityKey: z.string().min(1).optional(),
   source: z.enum(["mcp", "api", "cli"]).optional(),
+  validFrom: z.string().optional(),
+  validUntil: z.string().optional(),
 });
 export type CreateMemoryInput = z.infer<typeof CreateMemoryInputSchema>;
 
@@ -91,6 +95,8 @@ export const UpdateMemoryInputSchema = z.object({
   confidence: z.number().min(0).max(1).optional(),
   structured: z.record(z.unknown()).optional(),
   retention: RetentionPolicySchema.optional(),
+  validFrom: z.string().optional(),
+  validUntil: z.string().nullable().optional(),
 });
 export type UpdateMemoryInput = z.infer<typeof UpdateMemoryInputSchema>;
 
@@ -116,6 +122,7 @@ export const RetrieveRequestSchema = z.object({
    * the date filter eliminates every candidate.
    */
   now: z.string().min(1).optional(),
+  asOf: z.string().min(1).optional(),
 });
 export type RetrieveRequest = z.infer<typeof RetrieveRequestSchema>;
 
@@ -160,3 +167,19 @@ export const DEFAULT_IMPORTANCE: Record<MemoryType, number> = {
   procedural: 0.8,
   working: 0.3,
 };
+
+export function normalizeEntityKey(raw: string): string {
+  const segments = raw
+    .split(/[./]+/)
+    .map((seg) =>
+      seg
+        .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+        .replace(/[\s-]+/g, "_")
+        .replace(/_+/g, "_")
+        .replace(/^_+|_+$/g, "")
+        .toLowerCase(),
+    )
+    .filter((seg) => seg.length > 0);
+  return segments.length > 0 ? segments.join(".") : raw.trim().toLowerCase();
+}

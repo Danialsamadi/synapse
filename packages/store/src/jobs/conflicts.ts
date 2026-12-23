@@ -1,6 +1,6 @@
 import type { Memory } from "@synapse/core";
 import { cosineSimilarity, type EmbeddingProvider } from "@synapse/embeddings";
-import type { MemoryRepository } from "../memory-repository.js";
+import { supersedeClosedAt, type MemoryRepository } from "../memory-repository.js";
 import type { LlmClient } from "./llm.js";
 
 export type ConflictPolicy = "auto_supersede_newest" | "manual_only";
@@ -45,7 +45,7 @@ export async function detectAndResolve(
     repo.addLink(newFact.id, old.id, "contradicts");
     if (policy === "auto_supersede_newest") {
       repo.addLink(newFact.id, old.id, "supersedes");
-      repo.update(old.id, { status: "superseded" });
+      repo.update(old.id, { status: "superseded", validUntil: supersedeClosedAt(newFact, old) });
       out.superseded.push(old.id);
       repo.addAudit("supersede", JSON.stringify({
         winnerId: newFact.id,

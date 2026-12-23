@@ -112,6 +112,25 @@ export const MIGRATION_V5 = `
 ALTER TABLE embeddings ADD COLUMN vector_blob BLOB;
 `;
 
+export const MIGRATION_V6 = `
+ALTER TABLE memories ADD COLUMN valid_from TEXT;
+`;
+
+export const MIGRATION_V7 = `
+ALTER TABLE memories ADD COLUMN valid_until TEXT;
+`;
+
+export const MIGRATION_V8 = `
+CREATE TABLE IF NOT EXISTS entity_aliases (
+  user_id TEXT NOT NULL,
+  alias TEXT NOT NULL,
+  canonical_key TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, alias)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_aliases_canonical ON entity_aliases(user_id, canonical_key);
+`;
+
 /** Ordered migrations; index+1 = schema version stored in PRAGMA user_version. */
 export const MIGRATIONS: readonly string[] = [
   MIGRATION_V1,
@@ -119,6 +138,9 @@ export const MIGRATIONS: readonly string[] = [
   MIGRATION_V3,
   MIGRATION_V4,
   MIGRATION_V5,
+  MIGRATION_V6,
+  MIGRATION_V7,
+  MIGRATION_V8,
 ];
 
 import type DatabaseType from "better-sqlite3";

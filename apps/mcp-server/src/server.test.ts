@@ -166,4 +166,33 @@ describe("synapse MCP server", () => {
     assert.ok(!payload.reason.includes("AKIAABCDEFGHIJKLMNOP"));
     repo.close();
   });
+
+  it("memory_retrieve supports bi-temporal asOf queries", async () => {
+    const { repo, client } = await connected();
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "User lived in Montreal",
+      entityKey: "user.location",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "User lived in Lisbon",
+      entityKey: "user.location",
+      validFrom: "2024-06-01T00:00:00.000Z",
+    });
+
+    const res = await client.callTool({
+      name: "memory_retrieve",
+      arguments: { query: "where did user live", asOf: "2023-09-01T00:00:00.000Z" },
+    });
+    const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text) as {
+      memories: Array<{ content: string }>;
+    };
+    assert.ok(payload.memories.some((m) => m.content.includes("Montreal")));
+    assert.ok(!payload.memories.some((m) => m.content.includes("Lisbon")));
+    repo.close();
+  });
 });

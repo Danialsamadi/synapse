@@ -18,6 +18,7 @@ export const MemoryRetrieveToolInputSchema = z.object({
   limit: z.number().int().positive().max(20).optional(),
   types: z.array(z.enum(["episodic", "semantic", "procedural", "working"])).optional(),
   tags: z.array(z.string()).optional(),
+  asOf: z.string().min(1).optional(),
 });
 export type MemoryRetrieveToolInput = z.infer<typeof MemoryRetrieveToolInputSchema>;
 
@@ -55,6 +56,7 @@ export const MEMORY_TOOLS: ToolDefinition[] = [
         limit: { type: "number" },
         types: { type: "array", items: { type: "string", enum: ["episodic", "semantic", "procedural", "working"] } },
         tags: { type: "array", items: { type: "string" } },
+        asOf: { type: "string" },
       },
       required: ["query"],
     },
@@ -91,6 +93,7 @@ export async function executeMemoryTool(
       limit: input.limit ?? 8,
       ...(input.types ? { types: input.types } : {}),
       ...(input.tags ? { tags: input.tags } : {}),
+      ...(input.asOf ? { asOf: input.asOf } : {}),
     });
   }
   throw new Error(`Unknown memory tool: ${name}`);

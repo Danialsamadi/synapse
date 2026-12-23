@@ -68,4 +68,29 @@ describe("conflict engine", () => {
     assert.equal(detail.via, "conflict");
     repo.close();
   });
+
+  it("auto-supersede stamps validUntil on the superseded memory", async () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const embedder = new HashEmbeddingProvider();
+    const toronto = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "User lives in Toronto",
+      validFrom: "2023-01-01T00:00:00.000Z",
+    });
+    const vancouver = repo.create({
+      userId: "local",
+      type: "semantic",
+      content: "User lives in Vancouver",
+      validFrom: "2025-02-01T00:00:00.000Z",
+    });
+    const [tv, vv] = await embedder.embed([toronto.content, vancouver.content]);
+    repo.saveEmbedding(toronto.id, tv!, embedder.model);
+    repo.saveEmbedding(vancouver.id, vv!, embedder.model);
+
+    await detectAndResolve(repo, embedder, new FakeLlm(["YES"]), vancouver, "auto_supersede_newest");
+    assert.equal(repo.get(toronto.id)?.status, "superseded");
+    assert.equal(repo.get(toronto.id)?.validUntil, "2025-02-01T00:00:00.000Z");
+    repo.close();
+  });
 });

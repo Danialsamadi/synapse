@@ -72,4 +72,45 @@ describe("consolidate", () => {
     assert.ok(typeof detail.factsAdded === "number");
     repo.close();
   });
+
+  it("extracts procedural memories and passes existing_entity_keys context to the LLM", async () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const embedder = new HashEmbeddingProvider();
+    repo.createWithEntitySupersede({
+      userId: "local",
+      type: "semantic",
+      content: "User works at Acme",
+      entityKey: "user.employer",
+    });
+    repo.create({ userId: "local", type: "episodic", content: "Always show SQL diffs before migrations" });
+
+    const seenPrompts: Array<{ system: string; user: string }> = [];
+    const spyLlm = {
+      async complete(system: string, user: string) {
+        seenPrompts.push({ system, user });
+        if (seenPrompts.length === 1) {
+          return JSON.stringify({
+            facts: [
+              {
+                type: "procedural",
+                content: "Always show SQL diffs before migrations",
+                confidence: 0.9,
+                tags: ["workflow"],
+                supportingEpisodeIds: [],
+              },
+            ],
+          });
+        }
+        return "NO";
+      },
+    };
+
+    const res = await consolidate(repo, embedder, spyLlm);
+    assert.equal(res.factsAdded, 1);
+    assert.match(seenPrompts[0]!.user, /<existing_entity_keys>[\s\S]*user\.employer[\s\S]*<\/existing_entity_keys>/);
+    const procedural = repo.list("local", { status: "active", type: "procedural" });
+    assert.equal(procedural.length, 1);
+    assert.equal(procedural[0]!.content, "Always show SQL diffs before migrations");
+    repo.close();
+  });
 });

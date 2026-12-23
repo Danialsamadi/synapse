@@ -11,7 +11,9 @@ import {
   DEFAULT_IMPORTANCE,
   CreateMemoryInputSchema,
   UpdateMemoryInputSchema,
+  eventTime,
   newMemoryId,
+  normalizeEntityKey,
   detectSecret,
   secretsAllowed,
 } from "@synapse/core";
@@ -27,6 +29,15 @@ export const REINFORCE_GROWTH = 1.5;
 export const FEEDBACK_REINFORCE_GROWTH = 2;
 export const HALF_LIFE_CAP_DAYS = 365;
 const SQLITE_IN_CHUNK = 400;
+
+export function supersedeClosedAt(
+  winner: Pick<Memory, "validFrom" | "createdAt">,
+  old: Pick<Memory, "validFrom" | "createdAt">,
+): string {
+  const winnerStart = winner.validFrom ?? winner.createdAt;
+  const oldStart = old.validFrom ?? old.createdAt;
+  return Date.parse(winnerStart) >= Date.parse(oldStart) ? winnerStart : winner.createdAt;
+}
 
 export interface MemoryRepositoryOptions {
   /** Path to sqlite file, or ":memory:" for tests. */
@@ -83,6 +94,7 @@ export class MemoryRepository {
     // Provenance is trust: a fact the user stated (manual) starts more trusted
     // than one the agent inferred (tool/message).
     const defaultConfidence = sourceRefs.some((s) => s.kind === "manual") ? 0.9 : 0.7;
+    const validFrom = input.validFrom ?? eventTime({ createdAt: now, sourceRefs });
     const memory: Memory = {
       id: newMemoryId(),
       userId: input.userId,
@@ -96,6 +108,8 @@ export class MemoryRepository {
       confidence: input.confidence ?? defaultConfidence,
       decayHalfLifeDays:
         input.decayHalfLifeDays ?? DEFAULT_HALF_LIFE_DAYS[type],
+      validFrom,
+      ...(input.validUntil !== undefined ? { validUntil: input.validUntil } : {}),
       createdAt: now,
       updatedAt: now,
       sourceRefs,
@@ -110,11 +124,13 @@ export class MemoryRepository {
         `INSERT INTO memories (
           id, user_id, type, status, content, structured_json,
           importance, confidence, decay_half_life_days, last_accessed_at,
+          valid_from, valid_until,
           created_at, updated_at, source_refs_json, links_json, tags_json,
           retention_json, content_hash
         ) VALUES (
           @id, @user_id, @type, @status, @content, @structured_json,
           @importance, @confidence, @decay_half_life_days, @last_accessed_at,
+          @valid_from, @valid_until,
           @created_at, @updated_at, @source_refs_json, @links_json, @tags_json,
           @retention_json, @content_hash
         )`,
@@ -189,14 +205,21 @@ export class MemoryRepository {
       ...(patch.confidence !== undefined ? { confidence: patch.confidence } : {}),
       ...(patch.structured !== undefined ? { structured: patch.structured } : {}),
       ...(patch.retention !== undefined ? { retention: patch.retention } : {}),
+      ...(patch.validFrom !== undefined ? { validFrom: patch.validFrom } : {}),
       updatedAt: new Date().toISOString(),
     };
+    if (patch.validUntil === null) {
+      delete next.validUntil;
+    } else if (patch.validUntil !== undefined) {
+      next.validUntil = patch.validUntil;
+    }
     const hash = contentHash(next.type, next.content);
     this.db
       .prepare(
         `UPDATE memories SET status=@status, content=@content, structured_json=@structured_json,
          importance=@importance, confidence=@confidence, tags_json=@tags_json,
-         retention_json=@retention_json, updated_at=@updated_at, content_hash=@content_hash
+         retention_json=@retention_json, valid_from=@valid_from, valid_until=@valid_until,
+         updated_at=@updated_at, content_hash=@content_hash
          WHERE id=@id`,
       )
       .run({ ...toRow(next, hash), id });
@@ -220,16 +243,75 @@ export class MemoryRepository {
     return row ? fromRow(row) : null;
   }
 
+  registerEntityAlias(alias: string, canonicalKey: string, userId = "local"): string {
+    const normAlias = normalizeEntityKey(alias);
+    const normCanonical = normalizeEntityKey(canonicalKey);
+    this.db
+      .prepare(
+        `INSERT INTO entity_aliases (user_id, alias, canonical_key, created_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(user_id, alias) DO UPDATE SET
+           canonical_key = excluded.canonical_key,
+           created_at = excluded.created_at`,
+      )
+      .run(userId, normAlias, normCanonical, new Date().toISOString());
+    return normCanonical;
+  }
+
+  listActiveEntityKeys(userId = "local"): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT json_extract(structured_json, '$.entityKey') AS entity_key
+         FROM memories
+         WHERE user_id = ? AND status = 'active'
+           AND json_extract(structured_json, '$.entityKey') IS NOT NULL`,
+      )
+      .all(userId) as Array<{ entity_key: unknown }>;
+    const keys = new Set<string>();
+    for (const r of rows) {
+      if (typeof r.entity_key === "string" && r.entity_key.length > 0) {
+        keys.add(r.entity_key);
+      }
+    }
+    return [...keys].sort();
+  }
+
+  resolveEntityKey(userId: string, rawKey: string): string {
+    const norm = normalizeEntityKey(rawKey);
+    const aliased = this.db
+      .prepare(`SELECT canonical_key FROM entity_aliases WHERE user_id = ? AND alias = ?`)
+      .get(userId, norm) as { canonical_key: string } | undefined;
+    if (aliased) return aliased.canonical_key;
+    if (!norm.includes(".")) {
+      const suffix = `.${norm}`;
+      const matches = this.listActiveEntityKeys(userId).filter((k) =>
+        normalizeEntityKey(k).endsWith(suffix),
+      );
+      if (matches.length === 1) return normalizeEntityKey(matches[0]!);
+    }
+    return norm;
+  }
+
   findActiveByEntityKey(userId: string, entityKey: string): Memory[] {
+    const resolved = this.resolveEntityKey(userId, entityKey);
+    const aliasRows = this.db
+      .prepare(`SELECT alias FROM entity_aliases WHERE user_id = ? AND canonical_key = ?`)
+      .all(userId, resolved) as Array<{ alias: string }>;
+    const accepted = new Set([resolved, ...aliasRows.map((r) => r.alias)]);
     const rows = this.db
       .prepare(
         `SELECT * FROM memories
          WHERE user_id = ? AND status = 'active'
-           AND json_extract(structured_json, '$.entityKey') = ?
+           AND json_extract(structured_json, '$.entityKey') IS NOT NULL
          ORDER BY created_at DESC`,
       )
-      .all(userId, entityKey) as Row[];
-    return this.hydrateLinks(rows.map(fromRow));
+      .all(userId) as Row[];
+    const matched = rows.filter((row) => {
+      if (!row.structured_json) return false;
+      const parsed = JSON.parse(row.structured_json) as Record<string, unknown>;
+      return typeof parsed.entityKey === "string" && accepted.has(normalizeEntityKey(parsed.entityKey));
+    });
+    return this.hydrateLinks(matched.map(fromRow));
   }
 
   /**
@@ -249,21 +331,25 @@ export class MemoryRepository {
         : { memory: this.create(rest), supersededIds: [], deduped: false };
     }
 
-    const prior = this.findActiveByEntityKey(userId, entityKey).filter(
+    const resolvedKey = this.resolveEntityKey(userId, entityKey);
+    const prior = this.findActiveByEntityKey(userId, resolvedKey).filter(
       (m) => m.id !== existing?.id,
     );
     const memory = existing
-      ? existing.structured?.entityKey === entityKey
+      ? existing.structured?.entityKey === resolvedKey
         ? existing
         : this.update(existing.id, {
-            structured: { ...(existing.structured ?? {}), entityKey },
+            structured: { ...(existing.structured ?? {}), entityKey: resolvedKey },
           })!
       : this.create({
           ...rest,
-          structured: { ...(rest.structured ?? {}), entityKey },
+          structured: { ...(rest.structured ?? {}), entityKey: resolvedKey },
         });
     for (const old of prior) {
-      this.update(old.id, { status: "superseded" });
+      this.update(old.id, {
+        status: "superseded",
+        validUntil: supersedeClosedAt(memory, old),
+      });
       this.addLink(memory.id, old.id, "supersedes");
       this.addAudit("supersede", JSON.stringify({
         winnerId: memory.id,
@@ -282,9 +368,14 @@ export class MemoryRepository {
   resolveConflict(winnerId: string, loserId: string): { winner: Memory; loser: Memory } | null {
     if (winnerId === loserId) return null;
     return this.db.transaction(() => {
-      if (!this.get(winnerId) || !this.get(loserId)) return null;
+      const existingWinner = this.get(winnerId);
+      const existingLoser = this.get(loserId);
+      if (!existingWinner || !existingLoser) return null;
       const winner = this.update(winnerId, { status: "active" })!;
-      const loser = this.update(loserId, { status: "superseded" })!;
+      const loser = this.update(loserId, {
+        status: "superseded",
+        validUntil: supersedeClosedAt(winner, existingLoser),
+      })!;
       this.addLink(winnerId, loserId, "supersedes");
       return { winner, loser };
     })();
@@ -645,6 +736,8 @@ interface Row {
   decay_half_life_days: number;
   last_accessed_at: string | null;
   last_reinforced_at: string | null;
+  valid_from: string | null;
+  valid_until: string | null;
   created_at: string;
   updated_at: string;
   source_refs_json: string;
@@ -682,6 +775,8 @@ function toRow(m: Memory, hash: string) {
     confidence: m.confidence,
     decay_half_life_days: m.decayHalfLifeDays,
     last_accessed_at: m.lastAccessedAt ?? null,
+    valid_from: m.validFrom ?? null,
+    valid_until: m.validUntil ?? null,
     created_at: m.createdAt,
     updated_at: m.updatedAt,
     source_refs_json: JSON.stringify(m.sourceRefs),
@@ -725,5 +820,7 @@ function fromRow(row: Row): Memory {
   if (structured !== undefined) memory.structured = structured;
   if (row.last_accessed_at) memory.lastAccessedAt = row.last_accessed_at;
   if (row.last_reinforced_at) memory.lastReinforcedAt = row.last_reinforced_at;
+  if (row.valid_from) memory.validFrom = row.valid_from;
+  if (row.valid_until) memory.validUntil = row.valid_until;
   return memory;
 }

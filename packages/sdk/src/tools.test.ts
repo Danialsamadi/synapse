@@ -69,4 +69,30 @@ describe("tool write importance cap", () => {
     const props = write.inputSchema["properties"] as Record<string, { maximum?: number }>;
     assert.equal(props["importance"]?.maximum, TOOL_MAX_IMPORTANCE);
   });
+
+  it("memory_retrieve schema and executor forward asOf", async () => {
+    const retrieveTool = MEMORY_TOOLS.find((t) => t.name === "memory_retrieve")!;
+    const props = retrieveTool.inputSchema["properties"] as Record<string, { type?: string }>;
+    assert.equal(props["asOf"]?.type, "string");
+
+    const parsed = MemoryRetrieveToolInputSchema.parse({
+      query: "employer",
+      asOf: "2024-01-01T00:00:00Z",
+    });
+    assert.equal(parsed.asOf, "2024-01-01T00:00:00Z");
+
+    const captured: unknown[] = [];
+    const fakeClient = {
+      retrieve: async (input: unknown) => {
+        captured.push(input);
+        return { memories: [], stats: { candidateCount: 0, latencyMs: 0 } };
+      },
+    } as unknown as SynapseClient;
+    await executeMemoryTool(fakeClient, "memory_retrieve", {
+      query: "employer",
+      asOf: "2024-01-01T00:00:00Z",
+    });
+    const sent = captured[0] as { asOf?: string };
+    assert.equal(sent.asOf, "2024-01-01T00:00:00Z");
+  });
 });
