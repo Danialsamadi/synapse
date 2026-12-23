@@ -322,6 +322,16 @@ open http://localhost:8787/inspector
 curl -s http://localhost:8787/v1/export | python3 -m json.tool
 ```
 
+## What's new in v0.6.0
+
+- **Binary `Float32` vector storage & batched link hydration** — embeddings are persisted as packed binary SQLite `BLOB`s (`vector_blob`, schema v5) to eliminate `JSON.parse` overhead across similarity scans (with transparent fallback for legacy `vector_json` rows), and graph links are hydrated in chunked single-query batches instead of per-row `N+1` reads.
+- **2-hop degree-damped spreading activation** — replaces flat 1-hop `0.5x` link expansion with 2-hop structural propagation (`part_of`, `related_to`, `supports`) damped by `1 + log2(degree)` and a multi-path convergence cap, surfacing multi-hop chains without high-degree hub flooding.
+- **Bi-temporal validity windows & point-in-time `asOf` recall** — memories track `validFrom` and `validUntil` (schema v6–v7); entity supersession and conflict resolution automatically stamp `validUntil` on retired facts, and `asOf` queries recall what was valid at any historical timestamp.
+- **Canonical `entityKey` & alias resolution** — normalizes drifted keys (`User.Employer`, `user/employer`, unambiguous bare `.suffix` keys) and resolves custom `entity_aliases` (schema v8); consolidation reuses active entity keys and extracts both `semantic` facts and `procedural` preferences.
+- **Zero-dependency `ngram` embedder & offline `local` cache detection** — adds `SYNAPSE_EMBED_PROVIDER=ngram` (256-dim Weinberger signed feature hashing over identifier splits, prefix stems, bigrams, and char 3/4-grams) and automatically promotes to `local` when `@huggingface/transformers` and a cached ONNX model are already on disk.
+
+Full release history: [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
 GPL-3.0-only — see [LICENSE](LICENSE).

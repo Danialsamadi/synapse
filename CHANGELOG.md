@@ -27,7 +27,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning: [S
   eliminates `JSON.parse` overhead across retrieval, write dedup, and conflict
   scans while falling back transparently for legacy `vector_json` rows.
 - Batched graph link hydration (`hydrateLinks`): retires `links_json` parsing
-  and replaces per-row $N+1$ link queries with chunked single-query hydration.
+  and replaces per-row `N+1` link queries with chunked single-query hydration.
 - Graph retrieval upgraded from flat 1-hop `0.5x` link expansion to 2-hop
   degree-damped spreading activation (`part_of`, `related_to`, `supports`,
   damped by `1 + log2(degree)` with multi-path convergence cap).
