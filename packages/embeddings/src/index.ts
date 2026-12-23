@@ -56,3 +56,4 @@ export function cosineSimilarity(a: ArrayLike<number>, b: ArrayLike<number>): nu
 
 export { OpenAiEmbeddingProvider, type OpenAiEmbeddingOptions } from "./openai.js";
 export { LocalEmbeddingProvider } from "./local.js";
+export { NgramEmbeddingProvider } from "./ngram.js";

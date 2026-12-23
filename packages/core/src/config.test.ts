@@ -45,4 +45,13 @@ describe("provider config", () => {
       delete process.env.SYNAPSE_LLM_TEMPERATURE;
     }
   });
+
+  it("accepts ngram as an embedding provider", () => {
+    process.env.SYNAPSE_EMBED_PROVIDER = "ngram";
+    try {
+      assert.equal(loadEmbeddingConfig().provider, "ngram");
+    } finally {
+      delete process.env.SYNAPSE_EMBED_PROVIDER;
+    }
+  });
 });

@@ -1,6 +1,18 @@
+import { statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { EmbeddingProvider } from "./index.js";
 
 const DEFAULT_MODEL = "Xenova/all-MiniLM-L6-v2";
+
+function isDir(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Local embeddings via transformers.js (default all-MiniLM-L6-v2, 384 dims,
@@ -17,6 +29,20 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
   constructor(modelId = DEFAULT_MODEL) {
     this.modelId = modelId;
     this.model = `local:${modelId}`;
+  }
+
+  static isCachedOffline(modelId = DEFAULT_MODEL, cacheDir?: string): boolean {
+    try {
+      createRequire(import.meta.url).resolve("@huggingface/transformers");
+    } catch {
+      return false;
+    }
+    const hubDir =
+      cacheDir ??
+      process.env.HF_HUB_CACHE ??
+      join(process.env.HF_HOME ?? join(homedir(), ".cache", "huggingface"), "hub");
+    const modelDir = join(hubDir, `models--${modelId.replaceAll("/", "--")}`);
+    return isDir(join(modelDir, "onnx")) || isDir(join(modelDir, "snapshots"));
   }
 
   private load() {

@@ -1,5 +1,11 @@
 import { loadEmbeddingConfig, loadLlmConfig } from "@synapse/core";
-import { HashEmbeddingProvider, LocalEmbeddingProvider, OpenAiEmbeddingProvider, type EmbeddingProvider } from "@synapse/embeddings";
+import {
+  HashEmbeddingProvider,
+  LocalEmbeddingProvider,
+  NgramEmbeddingProvider,
+  OpenAiEmbeddingProvider,
+  type EmbeddingProvider,
+} from "@synapse/embeddings";
 import { ClaudeCliLlm, FakeLlm, OpenAiCompatLlm, type LlmClient } from "./jobs/llm.js";
 
 let reported = false;
@@ -14,14 +20,22 @@ export function createEmbedder(): EmbeddingProvider {
           apiKey: cfg.apiKey,
           model: cfg.model,
         });
+      case "ngram":
+        return new NgramEmbeddingProvider(
+          process.env.SYNAPSE_EMBED_DIMENSIONS ? cfg.dimensions : 256,
+        );
       case "local":
-        // Only an explicitly set model reaches the local provider — the config
-        // default ("text-embedding-3-small") is an OpenAI id, not a HF one.
         return process.env.SYNAPSE_EMBED_MODEL
           ? new LocalEmbeddingProvider(process.env.SYNAPSE_EMBED_MODEL)
           : new LocalEmbeddingProvider();
       case "hash":
       default:
+        if (!process.env.SYNAPSE_EMBED_PROVIDER) {
+          const modelId = process.env.SYNAPSE_EMBED_MODEL;
+          if (LocalEmbeddingProvider.isCachedOffline(modelId)) {
+            return modelId ? new LocalEmbeddingProvider(modelId) : new LocalEmbeddingProvider();
+          }
+        }
         return new HashEmbeddingProvider();
     }
   })();
