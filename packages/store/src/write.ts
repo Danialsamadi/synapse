@@ -62,7 +62,7 @@ export async function writeMemory(
       const candidates = repo
         .list(userId, { status: "active" })
         .filter((m) => m.type === input.type);
-      const vectors = repo.getEmbeddings(candidates.map((m) => m.id));
+      const vectors = repo.getEmbeddingVectors(candidates.map((m) => m.id));
       let best: { memory: Memory; sim: number } | null = null;
       for (const m of candidates) {
         const v = vectors.get(m.id);

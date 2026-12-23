@@ -26,6 +26,7 @@ export const REINFORCE_GROWTH = 1.5;
 /** "helpful" feedback: deliberate signal, stronger growth, no spacing gate. */
 export const FEEDBACK_REINFORCE_GROWTH = 2;
 export const HALF_LIFE_CAP_DAYS = 365;
+const SQLITE_IN_CHUNK = 400;
 
 export interface MemoryRepositoryOptions {
   /** Path to sqlite file, or ":memory:" for tests. */
@@ -139,7 +140,7 @@ export class MemoryRepository {
     const row = this.db
       .prepare(`SELECT * FROM memories WHERE id = ?`)
       .get(id) as Row | undefined;
-    return row ? this.withLinks(fromRow(row)) : null;
+    return row ? this.hydrateLinks([fromRow(row)])[0]! : null;
   }
 
   list(userId: string, opts?: { status?: MemoryStatus; type?: MemoryType }): Memory[] {
@@ -155,7 +156,7 @@ export class MemoryRepository {
     }
     sql += ` ORDER BY created_at DESC`;
     const rows = this.db.prepare(sql).all(...params) as Row[];
-    return rows.map((r) => this.withLinks(fromRow(r)));
+    return this.hydrateLinks(rows.map(fromRow));
   }
 
   softDelete(id: string): boolean {
@@ -228,7 +229,7 @@ export class MemoryRepository {
          ORDER BY created_at DESC`,
       )
       .all(userId, entityKey) as Row[];
-    return rows.map((r) => this.withLinks(fromRow(r)));
+    return this.hydrateLinks(rows.map(fromRow));
   }
 
   /**
@@ -289,16 +290,34 @@ export class MemoryRepository {
     })();
   }
 
-  private withLinks(m: Memory): Memory {
-    // Rel direction is from → to. Incoming links only apply for symmetric
-    // rels; reversing asymmetric ones like `supersedes` would misstate them.
-    const links = this.getLinks(m.id).flatMap((l) => {
-      if (l.fromId === m.id) return [{ rel: l.rel, targetId: l.toId }];
-      if (l.rel === "contradicts" || l.rel === "related_to")
-        return [{ rel: l.rel, targetId: l.fromId }];
-      return [];
-    });
-    return { ...m, links };
+  hydrateLinks(memories: Memory[]): Memory[] {
+    if (memories.length === 0) return [];
+    const byId = new Map<string, MemoryLink[]>();
+    for (const m of memories) byId.set(m.id, []);
+    const ids = [...byId.keys()];
+    const seenEdges = new Set<string>();
+    for (let i = 0; i < ids.length; i += SQLITE_IN_CHUNK) {
+      const chunk = ids.slice(i, i + SQLITE_IN_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(
+          `SELECT from_id, to_id, rel FROM links WHERE from_id IN (${placeholders}) OR to_id IN (${placeholders})`,
+        )
+        .all(...chunk, ...chunk) as Array<{ from_id: string; to_id: string; rel: string }>;
+      for (const r of rows) {
+        const edgeKey = `${r.from_id}\0${r.to_id}\0${r.rel}`;
+        if (seenEdges.has(edgeKey)) continue;
+        seenEdges.add(edgeKey);
+        const rel = r.rel as MemoryLink["rel"];
+        const fromLinks = byId.get(r.from_id);
+        if (fromLinks) fromLinks.push({ rel, targetId: r.to_id });
+        if (r.to_id !== r.from_id && (rel === "contradicts" || rel === "related_to")) {
+          const toLinks = byId.get(r.to_id);
+          if (toLinks) toLinks.push({ rel, targetId: r.from_id });
+        }
+      }
+    }
+    return memories.map((m) => ({ ...m, links: byId.get(m.id) ?? [] }));
   }
 
   addLink(fromId: string, toId: string, rel: MemoryLink["rel"]): void {
@@ -370,14 +389,17 @@ export class MemoryRepository {
           `Delete the old embedding or use a consistent model.`,
       );
     }
+    const f32 = Float32Array.from(vector);
+    const blob = Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
     this.db
       .prepare(
-        `INSERT INTO embeddings (memory_id, dims, vector_json, model, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO embeddings (memory_id, dims, vector_json, vector_blob, model, updated_at)
+         VALUES (?, ?, '[]', ?, ?, ?)
          ON CONFLICT(memory_id) DO UPDATE SET dims=excluded.dims,
-           vector_json=excluded.vector_json, model=excluded.model, updated_at=excluded.updated_at`,
+           vector_json=excluded.vector_json, vector_blob=excluded.vector_blob,
+           model=excluded.model, updated_at=excluded.updated_at`,
       )
-      .run(memoryId, vector.length, JSON.stringify(vector), model, new Date().toISOString());
+      .run(memoryId, vector.length, blob, model, new Date().toISOString());
   }
 
   /** All memories across users/statuses, for re-embedding after a model switch. */
@@ -397,14 +419,39 @@ export class MemoryRepository {
     })();
   }
 
+  getEmbeddingVectors(memoryIds: string[]): Map<string, Float32Array> {
+    const out = new Map<string, Float32Array>();
+    if (memoryIds.length === 0) return out;
+    for (let i = 0; i < memoryIds.length; i += SQLITE_IN_CHUNK) {
+      const chunk = memoryIds.slice(i, i + SQLITE_IN_CHUNK);
+      const placeholders = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(
+          `SELECT memory_id, vector_blob,
+             CASE WHEN vector_blob IS NULL THEN vector_json ELSE NULL END AS vector_json
+           FROM embeddings WHERE memory_id IN (${placeholders})`,
+        )
+        .all(...chunk) as Array<{
+          memory_id: string;
+          vector_blob: Buffer | null;
+          vector_json: string | null;
+        }>;
+      for (const r of rows) {
+        if (r.vector_blob !== null) {
+          out.set(r.memory_id, blobToFloat32Array(r.vector_blob));
+        } else if (r.vector_json !== null) {
+          out.set(r.memory_id, Float32Array.from(JSON.parse(r.vector_json) as number[]));
+        }
+      }
+    }
+    return out;
+  }
+
   getEmbeddings(memoryIds: string[]): Map<string, number[]> {
     const out = new Map<string, number[]>();
-    if (memoryIds.length === 0) return out;
-    const placeholders = memoryIds.map(() => "?").join(",");
-    const rows = this.db
-      .prepare(`SELECT memory_id, vector_json FROM embeddings WHERE memory_id IN (${placeholders})`)
-      .all(...memoryIds) as Array<{ memory_id: string; vector_json: string }>;
-    for (const r of rows) out.set(r.memory_id, JSON.parse(r.vector_json) as number[]);
+    for (const [id, vec] of this.getEmbeddingVectors(memoryIds)) {
+      out.set(id, Array.from(vec));
+    }
     return out;
   }
 
@@ -638,11 +685,21 @@ function toRow(m: Memory, hash: string) {
     created_at: m.createdAt,
     updated_at: m.updatedAt,
     source_refs_json: JSON.stringify(m.sourceRefs),
-    links_json: JSON.stringify(m.links),
+    links_json: "[]",
     tags_json: JSON.stringify(m.tags),
     retention_json: JSON.stringify(m.retention),
     content_hash: hash,
   };
+}
+
+function blobToFloat32Array(buf: Buffer): Float32Array {
+  const count = buf.byteLength >> 2;
+  if (buf.byteOffset % Float32Array.BYTES_PER_ELEMENT === 0) {
+    return new Float32Array(buf.buffer, buf.byteOffset, count);
+  }
+  const aligned = new Uint8Array(buf.byteLength);
+  aligned.set(buf);
+  return new Float32Array(aligned.buffer);
 }
 
 function fromRow(row: Row): Memory {
@@ -661,7 +718,7 @@ function fromRow(row: Row): Memory {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     sourceRefs: JSON.parse(row.source_refs_json) as Memory["sourceRefs"],
-    links: JSON.parse(row.links_json) as Memory["links"],
+    links: [],
     tags: JSON.parse(row.tags_json) as string[],
     retention: JSON.parse(row.retention_json) as Memory["retention"],
   };

@@ -29,7 +29,7 @@ export async function detectAndResolve(
     .filter((m) => m.id !== newFact.id);
   if (candidates.length === 0) return out;
 
-  const vectors = repo.getEmbeddings([newFact.id, ...candidates.map((m) => m.id)]);
+  const vectors = repo.getEmbeddingVectors([newFact.id, ...candidates.map((m) => m.id)]);
   const newVec = vectors.get(newFact.id);
   if (!newVec) return out;
 

@@ -35,4 +35,13 @@ describe("HashEmbeddingProvider", () => {
     assert.ok(a && b);
     assert.ok(cosineSimilarity(a, b) > 0.99);
   });
+
+  it("cosineSimilarity accepts Float32Array and mixed ArrayLike inputs", () => {
+    const a = new Float32Array([1, 2, 3]);
+    const b = new Float32Array([1, 2, 3]);
+    const c = [0, 1, 0];
+    assert.ok(Math.abs(cosineSimilarity(a, b) - 1) < 1e-6);
+    assert.ok(Math.abs(cosineSimilarity(a, c) - 2 / Math.sqrt(14)) < 1e-6);
+    assert.ok(Math.abs(cosineSimilarity(c, b) - 2 / Math.sqrt(14)) < 1e-6);
+  });
 });

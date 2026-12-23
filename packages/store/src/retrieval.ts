@@ -7,6 +7,7 @@ import {
   recencyBoost,
   DEFAULT_RANK_WEIGHTS,
   type Memory,
+  type MemoryLink,
   type RankWeights,
   type RetrieveRequest,
   type RetrievedMemory,
@@ -18,6 +19,10 @@ import { parseTimeWindow } from "./time-window.js";
 
 /** Additive boost for members of the best-ranked tag group. */
 export const GROUP_BOOST = 0.05;
+const SPREAD_RELS = new Set<MemoryLink["rel"]>(["part_of", "related_to", "supports"]);
+const MAX_SPREAD_HOPS = 2;
+const SPREAD_DECAY = 0.5;
+const CONVERGENCE_CAP_RATIO = 0.95;
 
 export class RetrievalService {
   constructor(
@@ -138,8 +143,8 @@ export class RetrievalService {
     // (thousands); the B′ union below saves scoring work, not scan work. Swap
     // the vector side to a sqlite-vec index if retrieval latency ever matters.
     const vectors = semantic
-      ? this.repo.getEmbeddings(eligible.map((m) => m.id))
-      : new Map<string, number[]>();
+      ? this.repo.getEmbeddingVectors(eligible.map((m) => m.id))
+      : new Map<string, Float32Array>();
     // (clock hoisted above — recency and decay use the same `now` as the window)
     const sims = new Map<string, number>();
     for (const m of eligible) {
@@ -210,25 +215,9 @@ export class RetrievalService {
     const topScored = aboveMinScore.slice(0, req.limit);
     let top = topScored.map(({ memory: m, score, breakdown }) => toRetrieved(m, score, breakdown, req, now));
 
-    // 1-hop expansion: a hit on a chapter should bring its book along.
-    // Structural rels only — following supersedes would resurface retired facts.
-    // ponytail: single hop at 0.5x score into leftover limit slots; spreading
-    // activation with depth/decay if graph recall ever proves insufficient.
-    const EXPAND_RELS = new Set(["part_of", "related_to"]);
     if (top.length > 0 && top.length < req.limit) {
-      const seen = new Set(top.map((t) => t.id));
-      const extras: RetrievedMemory[] = [];
-      for (const { memory: m, score } of topScored) {
-        for (const l of m.links) {
-          if (!EXPAND_RELS.has(l.rel) || seen.has(l.targetId)) continue;
-          const neighbor = this.repo.get(l.targetId);
-          if (!neighbor || neighbor.status !== "active") continue;
-          seen.add(neighbor.id);
-          const linkScore = score * 0.5;
-          extras.push(toRetrieved(neighbor, linkScore, { link: linkScore }, req, now));
-        }
-      }
-      extras.sort((a, b) => b.score - a.score);
+      const eligibleIds = new Set(eligible.map((m) => m.id));
+      const extras = spreadActivation(topScored, active, eligibleIds, req, now);
       top = [...top, ...extras.slice(0, req.limit - top.length)];
     }
     if (req.rerank && this.llm && top.length > 1) {
@@ -259,6 +248,65 @@ export class RetrievalService {
       stats: { candidateCount: candidates.length, latencyMs: Math.round(performance.now() - start) },
     };
   }
+}
+
+function spreadActivation(
+  seeds: Array<{ memory: Memory; score: number }>,
+  active: Memory[],
+  eligibleIds: Set<string>,
+  req: RetrieveRequest,
+  now: Date,
+): RetrievedMemory[] {
+  const activeById = new Map(active.map((m) => [m.id, m]));
+  const seedIds = new Set(seeds.map((s) => s.memory.id));
+  const accumulated = new Map<string, { score: number; maxParentScore: number }>();
+  let frontier = new Map<string, { memory: Memory; score: number }>(
+    seeds.map((s) => [s.memory.id, { memory: s.memory, score: s.score }]),
+  );
+
+  for (let hop = 0; hop < MAX_SPREAD_HOPS && frontier.size > 0; hop++) {
+    const touched = new Set<string>();
+    for (const [sourceId, { memory: source, score: sourceScore }] of frontier) {
+      const neighborIds = new Set<string>();
+      for (const l of source.links) {
+        if (SPREAD_RELS.has(l.rel) && l.targetId !== sourceId && activeById.has(l.targetId)) {
+          neighborIds.add(l.targetId);
+        }
+      }
+      const degree = neighborIds.size;
+      if (degree === 0) continue;
+      const propagated = (sourceScore * SPREAD_DECAY) / (1 + Math.log2(degree));
+      for (const targetId of neighborIds) {
+        if (seedIds.has(targetId)) continue;
+        const prev = accumulated.get(targetId);
+        const maxParentScore = Math.max(prev?.maxParentScore ?? 0, sourceScore);
+        const nextScore = Math.min(
+          maxParentScore * CONVERGENCE_CAP_RATIO,
+          (prev?.score ?? 0) + propagated,
+        );
+        accumulated.set(targetId, { score: nextScore, maxParentScore });
+        touched.add(targetId);
+      }
+    }
+    const nextFrontier = new Map<string, { memory: Memory; score: number }>();
+    for (const targetId of touched) {
+      const memory = activeById.get(targetId);
+      const entry = accumulated.get(targetId);
+      if (memory && entry) nextFrontier.set(targetId, { memory, score: entry.score });
+    }
+    frontier = nextFrontier;
+  }
+
+  const extras: RetrievedMemory[] = [];
+  for (const [id, { score }] of accumulated) {
+    if (!eligibleIds.has(id)) continue;
+    if (req.minScore !== undefined && score < req.minScore) continue;
+    const neighbor = activeById.get(id);
+    if (!neighbor) continue;
+    extras.push(toRetrieved(neighbor, score, { link: score }, req, now));
+  }
+  extras.sort((a, b) => b.score - a.score);
+  return extras;
 }
 
 /** LLM rerank of the final hit list, 1-based index reply ("3,1,2"). Any parse

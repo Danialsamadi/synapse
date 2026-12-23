@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type Database from "better-sqlite3";
 import { MemoryRepository } from "./memory-repository.js";
 
 describe("MemoryRepository", () => {
@@ -90,7 +91,12 @@ describe("MemoryRepository", () => {
     const m = repo.create({ userId: "local", type: "semantic", content: "Likes espresso" });
     repo.saveEmbedding(m.id, [0.1, 0.2, 0.3], "hash-embed-v0");
     const map = repo.getEmbeddings([m.id, "missing"]);
-    assert.deepEqual(map.get(m.id), [0.1, 0.2, 0.3]);
+    const vec = map.get(m.id);
+    assert.ok(vec);
+    assert.equal(vec.length, 3);
+    assert.ok(Math.abs(vec[0]! - 0.1) < 1e-6);
+    assert.ok(Math.abs(vec[1]! - 0.2) < 1e-6);
+    assert.ok(Math.abs(vec[2]! - 0.3) < 1e-6);
     assert.equal(map.has("missing"), false);
     repo.deleteEmbedding(m.id);
     assert.equal(repo.getEmbeddings([m.id]).size, 0);
@@ -504,6 +510,118 @@ describe("resolveConflict", () => {
     assert.throws(() => repo.resolveConflict(a.id, b.id), /disk full/);
     assert.equal(repo.get(a.id)?.status, "disputed");
     assert.equal(repo.get(b.id)?.status, "disputed");
+    repo.close();
+  });
+});
+
+describe("binary Float32 embeddings", () => {
+  it("stores vector_blob as raw Float32 bytes and reads Float32Array without JSON.parse", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const m = repo.create({ userId: "local", type: "semantic", content: "vector test" });
+    const input = [0.25, -0.5, 0.75, 1.0];
+    repo.saveEmbedding(m.id, input, "test-model");
+
+    const db = (repo as unknown as { db: Database.Database }).db;
+    const raw = db
+      .prepare("SELECT dims, vector_json, vector_blob FROM embeddings WHERE memory_id = ?")
+      .get(m.id) as { dims: number; vector_json: string; vector_blob: Buffer | null };
+    assert.equal(raw.dims, 4);
+    assert.equal(raw.vector_json, "[]");
+    assert.ok(Buffer.isBuffer(raw.vector_blob));
+    assert.equal(raw.vector_blob.byteLength, 16);
+
+    db.prepare("UPDATE embeddings SET vector_json = 'NOT_JSON' WHERE memory_id = ?").run(m.id);
+    const vecs = repo.getEmbeddingVectors([m.id]);
+    const vec = vecs.get(m.id);
+    assert.ok(vec instanceof Float32Array);
+    assert.deepEqual(Array.from(vec), input);
+    repo.close();
+  });
+
+  it("falls back to vector_json for legacy pre-V5 rows where vector_blob IS NULL", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const m = repo.create({ userId: "local", type: "semantic", content: "legacy vector" });
+    const db = (repo as unknown as { db: Database.Database }).db;
+    db.prepare(
+      `INSERT INTO embeddings (memory_id, dims, vector_json, vector_blob, model, updated_at)
+       VALUES (?, 3, '[0.5, -0.25, 1.0]', NULL, 'legacy-model', ?)`,
+    ).run(m.id, new Date().toISOString());
+
+    const vecs = repo.getEmbeddingVectors([m.id]);
+    const vec = vecs.get(m.id);
+    assert.ok(vec instanceof Float32Array);
+    assert.deepEqual(Array.from(vec), [0.5, -0.25, 1.0]);
+    assert.deepEqual(repo.getEmbeddings([m.id]).get(m.id), [0.5, -0.25, 1.0]);
+    repo.close();
+  });
+
+  it("chunks getEmbeddingVectors safely beyond 400 IDs", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const ids: string[] = [];
+    for (let i = 0; i < 450; i++) {
+      const m = repo.create({ userId: "local", type: "semantic", content: `vec item ${i}` });
+      repo.saveEmbedding(m.id, [i, 1], "test-model");
+      ids.push(m.id);
+    }
+    const vecs = repo.getEmbeddingVectors(ids);
+    assert.equal(vecs.size, 450);
+    assert.equal(vecs.get(ids[0]!)![0], 0);
+    assert.equal(vecs.get(ids[449]!)![0], 449);
+    repo.close();
+  });
+});
+
+describe("batched link hydration and links_json retirement", () => {
+  it("ignores links_json in fromRow and writes empty array in toRow", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const a = repo.create({ userId: "local", type: "semantic", content: "alpha" });
+    const b = repo.create({ userId: "local", type: "semantic", content: "beta" });
+    repo.addLink(a.id, b.id, "part_of");
+
+    const db = (repo as unknown as { db: Database.Database }).db;
+    const raw = db.prepare("SELECT links_json FROM memories WHERE id = ?").get(a.id) as { links_json: string };
+    assert.equal(raw.links_json, "[]");
+
+    db.prepare("UPDATE memories SET links_json = 'CORRUPT_JSON' WHERE id = ?").run(a.id);
+    const got = repo.get(a.id);
+    assert.deepEqual(got?.links, [{ rel: "part_of", targetId: b.id }]);
+    const listed = repo.list("local");
+    assert.deepEqual(listed.find((m) => m.id === a.id)?.links, [{ rel: "part_of", targetId: b.id }]);
+    repo.close();
+  });
+
+  it("hydrates links in batched queries without N+1 across >400 memories preserving directionality", () => {
+    const repo = new MemoryRepository({ path: ":memory:" });
+    const items = [];
+    for (let i = 0; i < 420; i++) {
+      items.push(repo.create({ userId: "local", type: "semantic", content: `node ${i}` }));
+    }
+    repo.addLink(items[0]!.id, items[419]!.id, "related_to");
+    repo.addLink(items[1]!.id, items[418]!.id, "contradicts");
+    repo.addLink(items[2]!.id, items[417]!.id, "part_of");
+    repo.addLink(items[3]!.id, items[416]!.id, "supersedes");
+
+    const db = (repo as unknown as { db: Database.Database }).db;
+    let linkQueries = 0;
+    const origPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => {
+      if (/FROM links/i.test(sql)) linkQueries++;
+      return origPrepare(sql);
+    }) as typeof db.prepare;
+
+    const listed = repo.list("local");
+    assert.equal(listed.length, 420);
+    assert.ok(linkQueries <= 2, `expected <= 2 batched link queries, got ${linkQueries}`);
+
+    const byId = new Map(listed.map((m) => [m.id, m]));
+    assert.deepEqual(byId.get(items[0]!.id)?.links, [{ rel: "related_to", targetId: items[419]!.id }]);
+    assert.deepEqual(byId.get(items[419]!.id)?.links, [{ rel: "related_to", targetId: items[0]!.id }]);
+    assert.deepEqual(byId.get(items[1]!.id)?.links, [{ rel: "contradicts", targetId: items[418]!.id }]);
+    assert.deepEqual(byId.get(items[418]!.id)?.links, [{ rel: "contradicts", targetId: items[1]!.id }]);
+    assert.deepEqual(byId.get(items[2]!.id)?.links, [{ rel: "part_of", targetId: items[417]!.id }]);
+    assert.deepEqual(byId.get(items[417]!.id)?.links, []);
+    assert.deepEqual(byId.get(items[3]!.id)?.links, [{ rel: "supersedes", targetId: items[416]!.id }]);
+    assert.deepEqual(byId.get(items[416]!.id)?.links, []);
     repo.close();
   });
 });

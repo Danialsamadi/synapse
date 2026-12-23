@@ -36,4 +36,29 @@ describe("runMigrations", () => {
     db.pragma(`user_version = ${MIGRATIONS.length + 5}`);
     assert.throws(() => runMigrations(db), /newer/i);
   });
+
+  it("MIGRATION_V5 adds vector_blob column to embeddings on fresh and upgraded V4 DBs", () => {
+    const fresh = new Database(":memory:");
+    runMigrations(fresh);
+    const freshCols = (fresh.pragma("table_info(embeddings)") as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(freshCols.includes("vector_blob"));
+    assert.equal(MIGRATIONS.length, 5);
+    fresh.close();
+
+    const upgraded = new Database(":memory:");
+    for (let i = 0; i < 4; i++) upgraded.exec(MIGRATIONS[i]!);
+    upgraded.pragma("user_version = 4");
+    const preCols = (upgraded.pragma("table_info(embeddings)") as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(!preCols.includes("vector_blob"));
+
+    runMigrations(upgraded);
+    const postCols = (upgraded.pragma("table_info(embeddings)") as Array<{ name: string }>).map((c) => c.name);
+    assert.ok(postCols.includes("vector_blob"));
+    assert.equal(upgraded.pragma("user_version", { simple: true }), 5);
+
+    upgraded.pragma("user_version = 0");
+    runMigrations(upgraded);
+    assert.equal(upgraded.pragma("user_version", { simple: true }), 5);
+    upgraded.close();
+  });
 });

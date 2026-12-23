@@ -108,8 +108,18 @@ export const MIGRATION_V4 = `
 ALTER TABLE memories ADD COLUMN last_reinforced_at TEXT;
 `;
 
+export const MIGRATION_V5 = `
+ALTER TABLE embeddings ADD COLUMN vector_blob BLOB;
+`;
+
 /** Ordered migrations; index+1 = schema version stored in PRAGMA user_version. */
-export const MIGRATIONS: readonly string[] = [MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4];
+export const MIGRATIONS: readonly string[] = [
+  MIGRATION_V1,
+  MIGRATION_V2,
+  MIGRATION_V3,
+  MIGRATION_V4,
+  MIGRATION_V5,
+];
 
 import type DatabaseType from "better-sqlite3";
 
